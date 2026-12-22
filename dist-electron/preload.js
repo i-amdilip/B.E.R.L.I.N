@@ -15,8 +15,10 @@ electron_1.contextBridge.exposeInMainWorld('berlin', {
         return () => electron_1.ipcRenderer.removeListener('berlin:status-changed', listener);
     },
     getMicrophonePermission: () => electron_1.ipcRenderer.invoke('berlin:get-mic-permission'),
+    requestMicrophonePermission: () => electron_1.ipcRenderer.invoke('berlin:request-mic-permission'),
     getStatus: () => electron_1.ipcRenderer.invoke('berlin:get-status'),
     sendMessage: (payload) => electron_1.ipcRenderer.invoke('berlin:send-message', payload),
+    processVoice: (payload) => electron_1.ipcRenderer.invoke('berlin:process-voice', payload),
     setOverride: (provider) => electron_1.ipcRenderer.invoke('berlin:set-override', provider),
     getConversations: (limit) => electron_1.ipcRenderer.invoke('berlin:get-conversations', limit),
     getMemories: (options) => electron_1.ipcRenderer.invoke('berlin:get-memories', options),

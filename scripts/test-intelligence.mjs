@@ -13,6 +13,15 @@ const { ProviderAdapterError } = require('../dist-electron/intelligence/llm/resp
 const { redactSecrets } = require('../dist-electron/intelligence/shared/logger.js');
 const { validateSendMessagePayload } = require('../dist-electron/intelligence/security/ipc-guards.js');
 
+function makeMultiProviderConfig() {
+  const cfg = loadProviderConfig();
+  cfg.providers.openai.enabled = true;
+  cfg.providers.claude.enabled = true;
+  cfg.providers.gemini.enabled = true;
+  cfg.geminiSearchEnabled = true;
+  return cfg;
+}
+
 function makeTempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'berlin-test-'));
 }
@@ -130,7 +139,7 @@ test('cross-LLM continuity, memory persistence, sticky override persistence, and
   const core = new BerlinCore({
     dataDir: dir,
     dbPath,
-    config: loadProviderConfig(),
+    config: makeMultiProviderConfig(),
     adapters: [openai, claude, gemini]
   });
 
@@ -221,7 +230,7 @@ test('cross-LLM continuity, memory persistence, sticky override persistence, and
     const reopened = new BerlinCore({
       dataDir: dir,
       dbPath,
-      config: loadProviderConfig(),
+      config: makeMultiProviderConfig(),
       adapters: [createMockAdapter('openai'), createMockAdapter('claude'), createMockAdapter('gemini')]
     });
     try {
@@ -242,7 +251,7 @@ test('cross-LLM continuity, memory persistence, sticky override persistence, and
 test('router retries transient errors and falls back cleanly while redacting secrets', async () => {
   const dir = makeTempDir();
   const dbPath = path.join(dir, 'berlin-fallback.sqlite');
-  const config = loadProviderConfig();
+  const config = makeMultiProviderConfig();
   config.providers.claude.maxRetries = 1;
   config.providers.claude.retryBaseDelayMs = 10;
 
@@ -353,7 +362,7 @@ test('failure modes (invalid key, network, rate limit, invalid model, timeout) h
   for (const s of scenarios) {
     const dir = makeTempDir();
     const dbPath = path.join(dir, 'berlin-err.sqlite');
-    const config = loadProviderConfig();
+    const config = makeMultiProviderConfig();
     config.providers.claude.maxRetries = 1;
     config.providers.claude.retryBaseDelayMs = 5;
 
@@ -400,7 +409,7 @@ test('failure modes (invalid key, network, rate limit, invalid model, timeout) h
   // Verify user message is preserved even when ALL providers fail.
   const dir = makeTempDir();
   const dbPath = path.join(dir, 'berlin-all-fail.sqlite');
-  const config = loadProviderConfig();
+  const config = makeMultiProviderConfig();
   for (const p of ['openai', 'claude', 'gemini']) {
     config.providers[p].maxRetries = 0;
   }
@@ -443,4 +452,196 @@ test('async EmbeddingProvider wrapper works cleanly with zero extra dependencies
   const vBatch = await asyncProvider.embedBatch(['Java NullPointerException debugging', 'weather today']);
   assert.equal(v1.length, syncProvider.dimensions);
   assert.equal(vBatch.length, 2);
+});
+
+test('Gemini-only default config blocks OpenAI and Claude completely, including errors and overrides', async () => {
+  const defaultCfg = loadProviderConfig();
+  assert.equal(defaultCfg.providers.openai.enabled, false);
+  assert.equal(defaultCfg.providers.claude.enabled, false);
+  assert.equal(defaultCfg.providers.gemini.enabled, true);
+
+  const dir = makeTempDir();
+  const dbPath = path.join(dir, 'gemini-only.sqlite');
+  const openai = createMockAdapter('openai');
+  const claude = createMockAdapter('claude');
+  const gemini = createMockAdapter('gemini');
+
+  const core = new BerlinCore({
+    dataDir: dir,
+    dbPath,
+    config: defaultCfg,
+    adapters: [openai, claude, gemini]
+  });
+
+  try {
+    assert.deepEqual(core.router.getConfiguredProviders(), ['gemini']);
+
+    const r1 = await core.handleMessage({ text: 'Hello BERLIN!' });
+    const r2 = await core.handleMessage({ text: 'Write a Java LRU cache class.' });
+    const r3 = await core.handleMessage({ text: 'BERLIN, use Claude for this: debug my code' });
+    const r4 = await core.handleMessage({ text: 'Switch to OpenAI' });
+
+    assert.equal(r1.provider, 'gemini');
+    assert.equal(r2.provider, 'gemini');
+    assert.equal(r3.provider, 'gemini');
+    assert.equal(r4.provider, 'gemini');
+    assert.equal(openai.calls.length, 0, 'OpenAI must receive 0 calls');
+    assert.equal(claude.calls.length, 0, 'Claude must receive 0 calls');
+    assert.equal(core.router.getStickyOverride(), null);
+  } finally {
+    core.close();
+  }
+
+  // Verify Gemini failure does NOT fall back to disabled OpenAI/Claude.
+  const failCfg = loadProviderConfig();
+  failCfg.providers.gemini.maxRetries = 0;
+  const openai2 = createMockAdapter('openai');
+  const claude2 = createMockAdapter('claude');
+  const failingGemini = createMockAdapter('gemini', async () => {
+    throw new ProviderAdapterError({
+      provider: 'gemini',
+      code: 'server',
+      message: 'Gemini temporarily unavailable',
+      statusCode: 503,
+      retryable: true
+    });
+  });
+
+  const coreFail = new BerlinCore({
+    dataDir: dir,
+    dbPath,
+    config: failCfg,
+    adapters: [openai2, claude2, failingGemini]
+  });
+
+  try {
+    await assert.rejects(() => coreFail.handleMessage({ text: 'Testing failure isolation' }));
+    assert.equal(openai2.calls.length, 0, 'Disabled OpenAI must never be called on Gemini failure');
+    assert.equal(claude2.calls.length, 0, 'Disabled Claude must never be called on Gemini failure');
+    const conv = coreFail.conversations.getOrCreateActiveConversation();
+    const msgs = coreFail.getConversationMessages(conv.id);
+    assert.ok(msgs.some((m) => m.content === 'Testing failure isolation'), 'History must be preserved');
+  } finally {
+    coreFail.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('voice pipeline validates audio, transcribes via Gemini only, handles silence, and formats TTS output', async () => {
+  const { validateAudioPayload } = require('../dist-electron/intelligence/voice/stt.service.js');
+  const { prepareTextForSpeech } = require('../dist-electron/intelligence/voice/tts.service.js');
+
+  assert.throws(() => validateAudioPayload({ dataBase64: 'short', mimeType: 'audio/webm' }));
+  assert.throws(() => validateAudioPayload({ dataBase64: 'A'.repeat(1000), mimeType: 'video/mp4' }));
+  const valid = validateAudioPayload({ dataBase64: 'A'.repeat(1024), mimeType: 'audio/webm;codecs=opus' });
+  assert.equal(valid.mimeType, 'audio/webm');
+
+  const spoken = prepareTextForSpeech('Here is the fix:\n```java\nint x = 1;\n```\nCheck [docs](https://example.com) for details.');
+  assert.ok(!spoken.includes('https://'));
+  assert.ok(!spoken.includes('int x = 1'));
+  assert.match(spoken, /code snippet omitted/i);
+
+  const dir = makeTempDir();
+  const dbPath = path.join(dir, 'voice.sqlite');
+  let callNum = 0;
+  const gemini = createMockAdapter('gemini', async (req) => {
+    callNum += 1;
+    // STT request carries audio attachment
+    if (req.messages[0]?.attachments?.[0]?.kind === 'audio') {
+      return {
+        provider: 'gemini',
+        model: 'gemini-4-hydrogen',
+        text: callNum === 1 ? 'What is TypeScript?' : '[SILENCE]',
+        toolCalls: [],
+        citations: [],
+        searchQueries: [],
+        usage: { inputTokens: 15, outputTokens: 5, totalTokens: 20 },
+        finishReason: 'stop',
+        latencyMs: 12,
+        usedWebSearch: false
+      };
+    }
+    return {
+      provider: 'gemini',
+      model: 'gemini-4-hydrogen',
+      text: '**TypeScript** is JavaScript with static types.',
+      toolCalls: [],
+      citations: [],
+      searchQueries: [],
+      usage: { inputTokens: 25, outputTokens: 10, totalTokens: 35 },
+      finishReason: 'stop',
+      latencyMs: 15,
+      usedWebSearch: false
+    };
+  });
+  const openai = createMockAdapter('openai');
+  const claude = createMockAdapter('claude');
+
+  const core = new BerlinCore({
+    dataDir: dir,
+    dbPath,
+    config: loadProviderConfig(),
+    adapters: [openai, claude, gemini]
+  });
+
+  try {
+    const res = await core.handleVoiceAudio({ dataBase64: 'A'.repeat(1024), mimeType: 'audio/webm' });
+    assert.equal(res.empty, false);
+    assert.equal(res.transcript, 'What is TypeScript?');
+    assert.equal(res.reply?.provider, 'gemini');
+    assert.equal(res.spokenText, 'TypeScript is JavaScript with static types.');
+    assert.equal(openai.calls.length, 0);
+    assert.equal(claude.calls.length, 0);
+
+    const silentRes = await core.handleVoiceAudio({ dataBase64: 'A'.repeat(1024), mimeType: 'audio/webm' });
+    assert.equal(silentRes.empty, true);
+    assert.equal(silentRes.reply, null);
+  } finally {
+    core.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('GeminiSttProvider retries transient 503 errors and falls back to alternate Gemini model', async () => {
+  const { GeminiSttProvider } = require('../dist-electron/intelligence/voice/stt.service.js');
+  const seenModels = [];
+  const mockGemini = {
+    id: 'gemini',
+    displayName: 'Gemini',
+    defaultModel: 'gemini-4-hydrogen',
+    fastModel: 'gemini-3.5-flash-lite',
+    supportsWebSearch: false,
+    supportsMultimodal: true,
+    supportsTools: true,
+    isConfigured: () => true,
+    async generate(req) {
+      seenModels.push(req.model);
+      if (seenModels.length <= 2) {
+        throw new ProviderAdapterError({
+          provider: 'gemini',
+          code: 'server',
+          message: '503 high demand',
+          statusCode: 503,
+          retryable: true
+        });
+      }
+      return {
+        provider: 'gemini',
+        model: req.model,
+        text: 'Hello BERLIN',
+        toolCalls: [],
+        citations: [],
+        searchQueries: [],
+        usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 },
+        finishReason: 'stop',
+        latencyMs: 10,
+        usedWebSearch: false
+      };
+    }
+  };
+
+  const stt = new GeminiSttProvider(mockGemini);
+  const res = await stt.transcribe({ dataBase64: 'A'.repeat(1024), mimeType: 'audio/webm' });
+  assert.equal(res.text, 'Hello BERLIN');
+  assert.deepEqual(seenModels, ['gemini-3.5-flash-lite', 'gemini-3.5-flash-lite', 'gemini-4-hydrogen']);
 });

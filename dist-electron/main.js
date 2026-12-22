@@ -7,6 +7,7 @@ const electron_1 = require("electron");
 const node_path_1 = __importDefault(require("node:path"));
 const berlin_core_js_1 = require("./intelligence/berlin-core.js");
 const ipc_guards_js_1 = require("./intelligence/security/ipc-guards.js");
+const stt_service_js_1 = require("./intelligence/voice/stt.service.js");
 let orbWindow = null;
 let berlinCore = null;
 function createOrb() {
@@ -52,6 +53,21 @@ const VALID_MEMORY_KINDS = new Set([
 ]);
 const VALID_PROVIDERS = new Set(['openai', 'claude', 'gemini']);
 electron_1.app.whenReady().then(() => {
+    // Allow audio-only microphone permission requests strictly from the trusted orb window.
+    electron_1.session.defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
+        const isOrb = Boolean(orbWindow && !orbWindow.isDestroyed() && webContents === orbWindow.webContents);
+        if (!isOrb) {
+            callback(false);
+            return;
+        }
+        if (permission === 'media') {
+            const mediaTypes = details.mediaTypes;
+            const audioOnly = !mediaTypes || (mediaTypes.includes('audio') && !mediaTypes.includes('video'));
+            callback(audioOnly);
+            return;
+        }
+        callback(false);
+    });
     berlinCore = new berlin_core_js_1.BerlinCore({
         dataDir: electron_1.app.getPath('userData'),
         onStatusChange: (status) => {
@@ -106,7 +122,19 @@ electron_1.app.whenReady().then(() => {
             return 'unsupported-platform';
         return electron_1.systemPreferences.getMediaAccessStatus('microphone');
     });
-    // --- B.E.R.L.I.N. 2.0 Intelligence IPC (strictly validated; API keys never leave main process) ---
+    electron_1.ipcMain.handle('berlin:request-mic-permission', async (event) => {
+        if (!(0, ipc_guards_js_1.isTrustedSender)(event, orbWindow)) {
+            throw new Error('Unauthorized IPC sender.');
+        }
+        if (process.platform !== 'darwin')
+            return 'unsupported-platform';
+        const current = electron_1.systemPreferences.getMediaAccessStatus('microphone');
+        if (current === 'granted')
+            return 'granted';
+        const granted = await electron_1.systemPreferences.askForMediaAccess('microphone');
+        return granted ? 'granted' : electron_1.systemPreferences.getMediaAccessStatus('microphone');
+    });
+    // --- B.E.R.L.I.N. 2.0 Intelligence & Voice IPC (API keys never leave main process) ---
     electron_1.ipcMain.handle('berlin:get-status', (event) => {
         if (!(0, ipc_guards_js_1.isTrustedSender)(event, orbWindow)) {
             throw new Error('Unauthorized IPC sender.');
@@ -123,6 +151,39 @@ electron_1.app.whenReady().then(() => {
             throw new Error('Intelligence core is not initialized.');
         const payload = (0, ipc_guards_js_1.validateSendMessagePayload)(rawPayload);
         return berlinCore.handleMessage(payload);
+    });
+    electron_1.ipcMain.handle('berlin:process-voice', async (event, rawAudio) => {
+        if (!(0, ipc_guards_js_1.isTrustedSender)(event, orbWindow)) {
+            throw new Error('Unauthorized IPC sender.');
+        }
+        if (!berlinCore)
+            throw new Error('Intelligence core is not initialized.');
+        const audio = (0, stt_service_js_1.validateAudioPayload)(rawAudio);
+        try {
+            const result = await berlinCore.handleVoiceAudio(audio);
+            return {
+                empty: result.empty,
+                transcript: result.transcript,
+                spokenText: result.spokenText,
+                provider: result.reply?.provider ?? null,
+                model: result.reply?.model ?? null,
+                text: result.reply?.text ?? ''
+            };
+        }
+        catch (err) {
+            const code = err?.normalized?.code;
+            const status = err?.normalized?.statusCode;
+            if (status === 503 || code === 'server') {
+                throw new Error('Gemini is temporarily busy (503). Please try again.');
+            }
+            if (code === 'rate_limit' || code === 'insufficient_credits') {
+                throw new Error('Gemini quota or rate limit reached. Please retry shortly.');
+            }
+            if (code === 'timeout') {
+                throw new Error('Voice request timed out. Please try again.');
+            }
+            throw new Error('Unable to process voice right now.');
+        }
     });
     electron_1.ipcMain.handle('berlin:set-override', (event, rawProvider) => {
         if (!(0, ipc_guards_js_1.isTrustedSender)(event, orbWindow)) {

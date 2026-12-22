@@ -29,12 +29,31 @@ function createAdapter(provider) {
 }
 
 async function testProvider(provider) {
-  const keyStatus = core.credentials.getStatus()[provider];
   const cfg = core.config.providers[provider];
+  if (!cfg.enabled) {
+    return {
+      provider,
+      enabled: false,
+      apiKeyDetected: core.credentials.getStatus()[provider].configured,
+      keySource: core.credentials.getStatus()[provider].source,
+      model: cfg.defaultModel,
+      auth: 'skipped (disabled)',
+      modelAvailable: false,
+      connected: false,
+      latencyMs: null,
+      responsePreview: null,
+      citations: 0,
+      errorCode: 'provider_disabled',
+      error: `${provider} is temporarily disabled for testing. No API call was made.`
+    };
+  }
+
+  const keyStatus = core.credentials.getStatus()[provider];
   const adapter = createAdapter(provider);
 
   const report = {
     provider,
+    enabled: true,
     apiKeyDetected: keyStatus.configured,
     keySource: keyStatus.source,
     model: cfg.defaultModel,
@@ -98,15 +117,16 @@ async function testProvider(provider) {
 }
 
 function printProviderReport(r) {
-  const icon = r.connected ? 'PASS' : 'FAIL';
+  const icon = !r.enabled ? 'DISABLED' : r.connected ? 'PASS' : 'FAIL';
   console.log(`\n[${icon}] ${r.provider.toUpperCase()}`);
+  console.log(`  Enabled:         ${r.enabled ? 'yes' : 'no (0 API calls)'}`);
   console.log(`  API key:         ${r.apiKeyDetected ? `detected (${r.keySource})` : 'MISSING'}`);
   console.log(`  Configured model:${r.model}`);
   console.log(`  Authentication:  ${r.auth}`);
   console.log(`  Model available: ${r.modelAvailable ? 'yes' : 'no'}`);
   if (r.latencyMs !== null) console.log(`  Latency:         ${r.latencyMs} ms`);
   if (r.responsePreview) console.log(`  Test response:   "${r.responsePreview}"`);
-  if (r.error) console.log(`  Error (${r.errorCode}): ${r.error}`);
+  if (r.error) console.log(`  Info (${r.errorCode}): ${r.error}`);
 }
 
 async function runProviderTests(target) {
@@ -116,7 +136,7 @@ async function runProviderTests(target) {
   for (const p of list) {
     const report = await testProvider(p);
     printProviderReport(report);
-    if (!report.connected) allPassed = false;
+    if (report.enabled && !report.connected) allPassed = false;
   }
   console.log('');
   return allPassed;

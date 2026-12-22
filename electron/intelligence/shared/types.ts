@@ -116,6 +116,7 @@ export type ProviderErrorCode =
   | 'model_not_found'
   | 'bad_request'
   | 'not_configured'
+  | 'provider_disabled'
   | 'unsupported'
   | 'unknown';
 

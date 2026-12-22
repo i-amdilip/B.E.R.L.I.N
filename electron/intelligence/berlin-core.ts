@@ -9,7 +9,7 @@ import type {
   ProviderId,
   TaskCategory
 } from './shared/types.js';
-import { registerLogSink, type ProviderEventLog } from './shared/logger.js';
+import { registerLogSink, logEvent, type ProviderEventLog } from './shared/logger.js';
 import { CredentialStore, loadDevEnvFile } from './security/credentials.js';
 import { loadProviderConfig, type BerlinLLMConfig } from './llm/provider-config.js';
 import { OpenAIAdapter } from './llm/providers/openai.adapter.js';
@@ -24,6 +24,8 @@ import { MemoryManager } from './memory/memory-manager.js';
 import { MemoryExtractor } from './memory/memory-extractor.js';
 import { ConversationSummarizer } from './memory/summarizer.js';
 import { ContextManager } from './memory/context-manager.js';
+import { GeminiSttProvider, type SttAudioInput, type SttProvider } from './voice/stt.service.js';
+import { prepareTextForSpeech } from './voice/tts.service.js';
 
 const STICKY_OVERRIDE_SETTING_KEY = 'sticky_provider_override';
 
@@ -62,13 +64,14 @@ export class BerlinCore {
   public readonly summarizer: ConversationSummarizer;
   public readonly contextManager: ContextManager;
   public readonly router: ModelRouter;
+  public readonly stt: SttProvider;
 
   private readonly onStatusChange?: (status: AssistantStatusPayload) => void;
   private readonly unregisterLogSink: () => void;
   private status: AssistantStatusPayload;
 
   constructor(options: BerlinCoreOptions) {
-    // Ensure dev `.env` overrides (including OPENAI_MODEL/ANTHROPIC_MODEL/GEMINI_MODEL) are loaded before config.
+    // Ensure dev `.env` overrides (including provider enabled flags and model IDs) load before config.
     loadDevEnvFile();
     this.credentials = options.credentials ?? new CredentialStore(options.dataDir);
     this.config = options.config ?? loadProviderConfig();
@@ -92,22 +95,82 @@ export class BerlinCore {
       this.summarizer
     );
 
-    const adapters: LLMProviderAdapter[] = options.adapters ?? [
-      new OpenAIAdapter(this.credentials, this.config.providers.openai),
-      new ClaudeAdapter(this.credentials, this.config.providers.claude),
-      new GeminiAdapter(this.credentials, this.config.providers.gemini)
-    ];
-
-    this.router = new ModelRouter(this.config, adapters);
-
-    // Restore persisted sticky provider override across restarts.
-    const savedSticky = this.database.getSetting(STICKY_OVERRIDE_SETTING_KEY);
-    if (savedSticky === 'openai' || savedSticky === 'claude' || savedSticky === 'gemini') {
-      this.router.setStickyOverride(savedSticky);
-    }
-
     // Record sanitized usage & error logs into SQLite (never API keys).
     this.unregisterLogSink = registerLogSink((entry) => this.persistLogEvent(entry));
+
+    let geminiAdapter: GeminiAdapter | null = null;
+    const adapters: LLMProviderAdapter[] = [];
+
+    if (options.adapters) {
+      for (const a of options.adapters) {
+        if (this.config.providers[a.id]?.enabled) {
+          adapters.push(a);
+          if (a.id === 'gemini') geminiAdapter = a as GeminiAdapter;
+        } else {
+          logEvent({
+            level: 'info',
+            event: 'provider_disabled',
+            provider: a.id,
+            message: `${a.displayName} is disabled for testing and was not initialized.`
+          });
+        }
+      }
+    } else {
+      // Only instantiate ENABLED providers so disabled provider API keys are never even read.
+      if (this.config.providers.openai.enabled) {
+        adapters.push(new OpenAIAdapter(this.credentials, this.config.providers.openai));
+      } else {
+        logEvent({
+          level: 'info',
+          event: 'provider_disabled',
+          provider: 'openai',
+          message: 'OpenAI is disabled for testing. Adapter kept intact but not initialized.'
+        });
+      }
+
+      if (this.config.providers.claude.enabled) {
+        adapters.push(new ClaudeAdapter(this.credentials, this.config.providers.claude));
+      } else {
+        logEvent({
+          level: 'info',
+          event: 'provider_disabled',
+          provider: 'claude',
+          message: 'Claude is disabled for testing. Adapter kept intact but not initialized.'
+        });
+      }
+
+      if (this.config.providers.gemini.enabled) {
+        geminiAdapter = new GeminiAdapter(this.credentials, this.config.providers.gemini, {
+          searchEnabled: this.config.geminiSearchEnabled
+        });
+        adapters.push(geminiAdapter);
+      } else {
+        logEvent({
+          level: 'info',
+          event: 'provider_disabled',
+          provider: 'gemini',
+          message: 'Gemini is disabled for testing. Adapter kept intact but not initialized.'
+        });
+      }
+    }
+
+    this.router = new ModelRouter(this.config, adapters);
+    this.stt = new GeminiSttProvider(geminiAdapter);
+
+    // Restore persisted sticky provider override only if that provider is currently enabled.
+    const savedSticky = this.database.getSetting(STICKY_OVERRIDE_SETTING_KEY);
+    if (savedSticky === 'openai' || savedSticky === 'claude' || savedSticky === 'gemini') {
+      if (this.router.isProviderEnabled(savedSticky)) {
+        this.router.setStickyOverride(savedSticky);
+      } else {
+        logEvent({
+          level: 'warn',
+          event: 'override_rejected_disabled',
+          provider: savedSticky,
+          message: `Persisted sticky override "${savedSticky}" ignored because provider is disabled for testing.`
+        });
+      }
+    }
 
     this.status = {
       mode: 'idle',
@@ -356,6 +419,56 @@ export class BerlinCore {
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Unable to process request.';
+      this.updateStatus({
+        mode: 'idle',
+        switching: false,
+        error: message
+      });
+      throw err;
+    }
+  }
+
+  public async handleVoiceAudio(input: SttAudioInput): Promise<{
+    transcript: string;
+    spokenText: string;
+    empty: boolean;
+    reply: BerlinReply | null;
+  }> {
+    this.updateStatus({
+      mode: 'thinking',
+      switching: false,
+      error: null
+    });
+
+    try {
+      const transcription = await this.stt.transcribe(input);
+      if (transcription.empty) {
+        this.updateStatus({
+          mode: 'idle',
+          switching: false,
+          error: null
+        });
+        return {
+          transcript: '',
+          spokenText: '',
+          empty: true,
+          reply: null
+        };
+      }
+
+      const reply = await this.handleMessage({
+        text: transcription.text,
+        signal: input.signal
+      });
+
+      return {
+        transcript: transcription.text,
+        spokenText: prepareTextForSpeech(reply.text),
+        empty: false,
+        reply
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Voice processing failed.';
       this.updateStatus({
         mode: 'idle',
         switching: false,

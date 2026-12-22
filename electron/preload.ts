@@ -12,6 +12,15 @@ export interface AssistantStatusIPC {
   updatedAt: string;
 }
 
+export interface VoiceProcessResultIPC {
+  empty: boolean;
+  transcript: string;
+  spokenText: string;
+  provider: 'openai' | 'claude' | 'gemini' | null;
+  model: string | null;
+  text: string;
+}
+
 contextBridge.exposeInMainWorld('berlin', {
   onToggleListening: (callback: () => void) => {
     const listener = () => callback();
@@ -30,6 +39,9 @@ contextBridge.exposeInMainWorld('berlin', {
   getMicrophonePermission: () =>
     ipcRenderer.invoke('berlin:get-mic-permission') as Promise<string>,
 
+  requestMicrophonePermission: () =>
+    ipcRenderer.invoke('berlin:request-mic-permission') as Promise<string>,
+
   getStatus: () =>
     ipcRenderer.invoke('berlin:get-status') as Promise<AssistantStatusIPC>,
 
@@ -39,6 +51,9 @@ contextBridge.exposeInMainWorld('berlin', {
     overrideProvider?: 'openai' | 'claude' | 'gemini';
     overrideScope?: 'once' | 'sticky';
   }) => ipcRenderer.invoke('berlin:send-message', payload),
+
+  processVoice: (payload: { dataBase64: string; mimeType: string }) =>
+    ipcRenderer.invoke('berlin:process-voice', payload) as Promise<VoiceProcessResultIPC>,
 
   setOverride: (provider: 'openai' | 'claude' | 'gemini' | null) =>
     ipcRenderer.invoke('berlin:set-override', provider) as Promise<AssistantStatusIPC>,

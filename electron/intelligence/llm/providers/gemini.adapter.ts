@@ -87,7 +87,7 @@ export class GeminiAdapter implements LLMProviderAdapter {
   public readonly displayName = 'Gemini';
   public readonly defaultModel: string;
   public readonly fastModel: string;
-  public readonly supportsWebSearch = true;
+  public readonly supportsWebSearch: boolean;
   public readonly supportsMultimodal = true;
   public readonly supportsTools = true;
 
@@ -96,11 +96,16 @@ export class GeminiAdapter implements LLMProviderAdapter {
   private client: GoogleGenAI | null = null;
   private lastApiKey: string | null = null;
 
-  constructor(credentials: CredentialStore, config: ProviderModelConfig) {
+  constructor(
+    credentials: CredentialStore,
+    config: ProviderModelConfig,
+    options?: { searchEnabled?: boolean }
+  ) {
     this.credentials = credentials;
     this.defaultModel = config.defaultModel;
     this.fastModel = config.fastModel;
     this.defaultMaxOutputTokens = config.defaultMaxOutputTokens;
+    this.supportsWebSearch = Boolean(options?.searchEnabled);
   }
 
   public isConfigured(): boolean {

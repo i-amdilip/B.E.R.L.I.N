@@ -1,4 +1,4 @@
-import { app, BrowserWindow, globalShortcut, ipcMain, systemPreferences } from 'electron';
+import { app, BrowserWindow, globalShortcut, ipcMain, session, systemPreferences } from 'electron';
 import path from 'node:path';
 import { BerlinCore } from './intelligence/berlin-core.js';
 import {
@@ -7,6 +7,7 @@ import {
   validatePoint,
   validateSendMessagePayload
 } from './intelligence/security/ipc-guards.js';
+import { validateAudioPayload } from './intelligence/voice/stt.service.js';
 import type { MemoryKind, ProviderId } from './intelligence/shared/types.js';
 
 let orbWindow: BrowserWindow | null = null;
@@ -65,6 +66,22 @@ const VALID_MEMORY_KINDS = new Set<MemoryKind>([
 const VALID_PROVIDERS = new Set<ProviderId>(['openai', 'claude', 'gemini']);
 
 app.whenReady().then(() => {
+  // Allow audio-only microphone permission requests strictly from the trusted orb window.
+  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
+    const isOrb = Boolean(orbWindow && !orbWindow.isDestroyed() && webContents === orbWindow.webContents);
+    if (!isOrb) {
+      callback(false);
+      return;
+    }
+    if (permission === 'media') {
+      const mediaTypes = (details as { mediaTypes?: string[] }).mediaTypes;
+      const audioOnly = !mediaTypes || (mediaTypes.includes('audio') && !mediaTypes.includes('video'));
+      callback(audioOnly);
+      return;
+    }
+    callback(false);
+  });
+
   berlinCore = new BerlinCore({
     dataDir: app.getPath('userData'),
     onStatusChange: (status) => {
@@ -123,7 +140,18 @@ app.whenReady().then(() => {
     return systemPreferences.getMediaAccessStatus('microphone');
   });
 
-  // --- B.E.R.L.I.N. 2.0 Intelligence IPC (strictly validated; API keys never leave main process) ---
+  ipcMain.handle('berlin:request-mic-permission', async (event) => {
+    if (!isTrustedSender(event, orbWindow)) {
+      throw new Error('Unauthorized IPC sender.');
+    }
+    if (process.platform !== 'darwin') return 'unsupported-platform';
+    const current = systemPreferences.getMediaAccessStatus('microphone');
+    if (current === 'granted') return 'granted';
+    const granted = await systemPreferences.askForMediaAccess('microphone');
+    return granted ? 'granted' : systemPreferences.getMediaAccessStatus('microphone');
+  });
+
+  // --- B.E.R.L.I.N. 2.0 Intelligence & Voice IPC (API keys never leave main process) ---
 
   ipcMain.handle('berlin:get-status', (event) => {
     if (!isTrustedSender(event, orbWindow)) {
@@ -140,6 +168,38 @@ app.whenReady().then(() => {
     if (!berlinCore) throw new Error('Intelligence core is not initialized.');
     const payload = validateSendMessagePayload(rawPayload);
     return berlinCore.handleMessage(payload);
+  });
+
+  ipcMain.handle('berlin:process-voice', async (event, rawAudio: unknown) => {
+    if (!isTrustedSender(event, orbWindow)) {
+      throw new Error('Unauthorized IPC sender.');
+    }
+    if (!berlinCore) throw new Error('Intelligence core is not initialized.');
+    const audio = validateAudioPayload(rawAudio);
+    try {
+      const result = await berlinCore.handleVoiceAudio(audio);
+      return {
+        empty: result.empty,
+        transcript: result.transcript,
+        spokenText: result.spokenText,
+        provider: result.reply?.provider ?? null,
+        model: result.reply?.model ?? null,
+        text: result.reply?.text ?? ''
+      };
+    } catch (err) {
+      const code = (err as { normalized?: { code?: string; statusCode?: number } })?.normalized?.code;
+      const status = (err as { normalized?: { statusCode?: number } })?.normalized?.statusCode;
+      if (status === 503 || code === 'server') {
+        throw new Error('Gemini is temporarily busy (503). Please try again.');
+      }
+      if (code === 'rate_limit' || code === 'insufficient_credits') {
+        throw new Error('Gemini quota or rate limit reached. Please retry shortly.');
+      }
+      if (code === 'timeout') {
+        throw new Error('Voice request timed out. Please try again.');
+      }
+      throw new Error('Unable to process voice right now.');
+    }
   });
 
   ipcMain.handle('berlin:set-override', (event, rawProvider: unknown) => {

@@ -14,12 +14,22 @@ export interface BerlinStatus {
   updatedAt: string;
 }
 
+export interface VoiceProcessResult {
+  empty: boolean;
+  transcript: string;
+  spokenText: string;
+  provider: ProviderId | null;
+  model: string | null;
+  text: string;
+}
+
 declare global {
   interface Window {
     berlin: {
       onToggleListening: (callback: () => void) => () => void;
       onStatusChanged: (callback: (status: BerlinStatus) => void) => () => void;
       getMicrophonePermission: () => Promise<string>;
+      requestMicrophonePermission: () => Promise<string>;
       getStatus: () => Promise<BerlinStatus>;
       sendMessage: (payload: {
         text: string;
@@ -27,6 +37,7 @@ declare global {
         overrideProvider?: ProviderId;
         overrideScope?: 'once' | 'sticky';
       }) => Promise<unknown>;
+      processVoice: (payload: { dataBase64: string; mimeType: string }) => Promise<VoiceProcessResult>;
       setOverride: (provider: ProviderId | null) => Promise<BerlinStatus>;
       getConversations: (limit?: number) => Promise<unknown[]>;
       getMemories: (options?: { kind?: string; limit?: number }) => Promise<unknown[]>;

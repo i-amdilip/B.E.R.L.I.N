@@ -1,5 +1,6 @@
-import { useEffect, useState, useRef } from 'react';
+import { useEffect, useState, useRef, useCallback } from 'react';
 import type { BerlinStatus } from './global';
+import { VoiceRecorder, speakText, stopSpeaking, type RecordedAudio } from './voice/voiceController';
 
 type Mode = 'idle' | 'listening' | 'thinking';
 
@@ -8,9 +9,91 @@ export default function App() {
   const [expanded, setExpanded] = useState(false);
   const [permission, setPermission] = useState('unknown');
   const [engineStatus, setEngineStatus] = useState<BerlinStatus | null>(null);
+  const [voiceNote, setVoiceNote] = useState<string | null>(null);
 
   const dragStart = useRef<{ x: number; y: number } | null>(null);
   const dragged = useRef(false);
+  const recorderRef = useRef<VoiceRecorder>(new VoiceRecorder());
+  const submittingRef = useRef(false);
+  const modeRef = useRef<Mode>('idle');
+
+  useEffect(() => {
+    modeRef.current = mode;
+  }, [mode]);
+
+  const submitRecordedAudio = useCallback(async (audio: RecordedAudio | null) => {
+    if (submittingRef.current) return;
+    if (!audio || !audio.hadSpeech) {
+      setVoiceNote(audio ? 'No speech detected.' : null);
+      setMode('idle');
+      return;
+    }
+
+    submittingRef.current = true;
+    setVoiceNote(null);
+    setMode('thinking');
+
+    try {
+      const result = await window.berlin.processVoice({
+        dataBase64: audio.dataBase64,
+        mimeType: audio.mimeType
+      });
+
+      if (result.empty) {
+        setVoiceNote('No speech detected.');
+      } else if (result.spokenText) {
+        speakText(result.spokenText);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Voice request failed.';
+      setVoiceNote(msg.length > 90 ? `${msg.slice(0, 87)}...` : msg);
+    } finally {
+      submittingRef.current = false;
+      setMode('idle');
+    }
+  }, []);
+
+  const toggle = useCallback(async () => {
+    if (submittingRef.current) return;
+
+    if (recorderRef.current.isActive()) {
+      const audio = await recorderRef.current.stop();
+      await submitRecordedAudio(audio);
+      return;
+    }
+
+    if (modeRef.current === 'thinking') return;
+
+    stopSpeaking();
+    setVoiceNote(null);
+    setExpanded(true);
+
+    try {
+      const micStatus = await window.berlin.requestMicrophonePermission();
+      setPermission(micStatus);
+      if (micStatus === 'denied' || micStatus === 'restricted') {
+        setVoiceNote('Microphone access denied.');
+        setMode('idle');
+        return;
+      }
+
+      await recorderRef.current.start({
+        onError: (msg) => {
+          setVoiceNote(msg);
+          setMode('idle');
+        },
+        onAutoStop: (audio) => {
+          void submitRecordedAudio(audio);
+        }
+      });
+      setMode('listening');
+    } catch (err) {
+      recorderRef.current.cancel();
+      const msg = err instanceof Error ? err.message : 'Unable to start microphone.';
+      setVoiceNote(msg.length > 90 ? `${msg.slice(0, 87)}...` : msg);
+      setMode('idle');
+    }
+  }, [submitRecordedAudio]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
     dragStart.current = { x: e.screenX, y: e.screenY };
@@ -43,7 +126,7 @@ export default function App() {
       return;
     }
 
-    toggle();
+    void toggle();
   };
 
   useEffect(() => {
@@ -54,15 +137,15 @@ export default function App() {
     }).catch(() => {});
 
     const unsubToggle = window.berlin.onToggleListening(() => {
-      setMode(current => current === 'listening' ? 'idle' : 'listening');
-      setExpanded(true);
+      void toggle();
     });
 
     const unsubStatus = window.berlin.onStatusChanged((status) => {
       setEngineStatus(status);
       setMode((current) => {
+        if (current === 'listening') return current;
         if (status.mode === 'thinking') return 'thinking';
-        if (current === 'thinking') return 'idle';
+        if (current === 'thinking' && !submittingRef.current) return 'idle';
         return current;
       });
     });
@@ -70,15 +153,12 @@ export default function App() {
     return () => {
       unsubToggle();
       unsubStatus();
+      recorderRef.current.cancel();
+      stopSpeaking();
     };
-  }, []);
+  }, [toggle]);
 
   useEffect(() => { window.berlin.setExpanded(expanded); }, [expanded]);
-
-  const toggle = () => {
-    setMode(current => current === 'listening' ? 'idle' : 'listening');
-    setExpanded(true);
-  };
 
   const providerLabel = engineStatus?.activeProvider === 'openai'
     ? 'OpenAI'
@@ -88,19 +168,21 @@ export default function App() {
         ? 'Gemini'
         : null;
 
-  const statusText = engineStatus?.error
-    ? 'Engine error.'
-    : mode === 'listening'
-      ? 'Listening for your command…'
-      : mode === 'thinking'
-        ? engineStatus?.switching && providerLabel
-          ? `Switching to ${providerLabel}…`
+  const statusText = voiceNote
+    ? voiceNote
+    : engineStatus?.error
+      ? 'Engine error.'
+      : mode === 'listening'
+        ? 'Listening for your command…'
+        : mode === 'thinking'
+          ? engineStatus?.switching && providerLabel
+            ? `Switching to ${providerLabel}…`
+            : providerLabel
+              ? `Processing via ${providerLabel}…`
+              : 'Processing…'
           : providerLabel
-            ? `Processing via ${providerLabel}…`
-            : 'Processing…'
-        : providerLabel
-          ? `Standing by · ${providerLabel}`
-          : 'Standing by.';
+            ? `Standing by · ${providerLabel}`
+            : 'Standing by.';
 
   return (
     <main className={`assistant ${expanded ? 'expanded' : ''}`}>
@@ -108,7 +190,7 @@ export default function App() {
         className={`orb ${mode}`}
         data-provider={engineStatus?.activeProvider ?? undefined}
         data-switching={engineStatus?.switching ? 'true' : undefined}
-        data-error={engineStatus?.error ? 'true' : undefined}
+        data-error={(engineStatus?.error || voiceNote) ? 'true' : undefined}
         onClick={handleOrbClick}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
@@ -123,7 +205,7 @@ export default function App() {
       </button>
       {expanded && (
         <section className="status-panel">
-          <div className="brand-row"><span className="brand-mark">B</span><span>B.E.R.L.I.N.</span><button className="close" onClick={() => setExpanded(false)} aria-label="Collapse">×</button></div>
+          <div className="brand-row"><span className="brand-mark">B</span><span>B.E.R.L.I.N.</span><button className="close" onClick={() => { recorderRef.current.cancel(); stopSpeaking(); setMode('idle'); setExpanded(false); }} aria-label="Collapse">×</button></div>
           <p className="status">{statusText}</p>
           <p className="hint">Click the orb or press ⌘ ⇧ Space</p>
           <p className="permission">Microphone permission: {permission}</p>
