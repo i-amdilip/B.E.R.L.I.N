@@ -1,5 +1,16 @@
-
 import { contextBridge, ipcRenderer } from 'electron';
+
+export interface AssistantStatusIPC {
+  mode: 'idle' | 'listening' | 'thinking';
+  activeProvider: 'openai' | 'claude' | 'gemini' | null;
+  activeModel: string | null;
+  lastCategory: string | null;
+  switching: boolean;
+  stickyProvider: 'openai' | 'claude' | 'gemini' | null;
+  error: string | null;
+  configuredProviders: Array<'openai' | 'claude' | 'gemini'>;
+  updatedAt: string;
+}
 
 contextBridge.exposeInMainWorld('berlin', {
   onToggleListening: (callback: () => void) => {
@@ -8,8 +19,35 @@ contextBridge.exposeInMainWorld('berlin', {
     return () => ipcRenderer.removeListener('berlin:toggle-listening', listener);
   },
 
+  onStatusChanged: (callback: (status: AssistantStatusIPC) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, status: AssistantStatusIPC) => {
+      callback(status);
+    };
+    ipcRenderer.on('berlin:status-changed', listener);
+    return () => ipcRenderer.removeListener('berlin:status-changed', listener);
+  },
+
   getMicrophonePermission: () =>
     ipcRenderer.invoke('berlin:get-mic-permission') as Promise<string>,
+
+  getStatus: () =>
+    ipcRenderer.invoke('berlin:get-status') as Promise<AssistantStatusIPC>,
+
+  sendMessage: (payload: {
+    text: string;
+    conversationId?: string;
+    overrideProvider?: 'openai' | 'claude' | 'gemini';
+    overrideScope?: 'once' | 'sticky';
+  }) => ipcRenderer.invoke('berlin:send-message', payload),
+
+  setOverride: (provider: 'openai' | 'claude' | 'gemini' | null) =>
+    ipcRenderer.invoke('berlin:set-override', provider) as Promise<AssistantStatusIPC>,
+
+  getConversations: (limit?: number) =>
+    ipcRenderer.invoke('berlin:get-conversations', limit),
+
+  getMemories: (options?: { kind?: string; limit?: number }) =>
+    ipcRenderer.invoke('berlin:get-memories', options),
 
   setExpanded: (expanded: boolean) =>
     ipcRenderer.send('berlin:set-expanded', expanded),

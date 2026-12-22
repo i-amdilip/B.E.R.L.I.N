@@ -1,7 +1,16 @@
 import { app, BrowserWindow, globalShortcut, ipcMain, systemPreferences } from 'electron';
 import path from 'node:path';
+import { BerlinCore } from './intelligence/berlin-core.js';
+import {
+  isTrustedSender,
+  validateBoolean,
+  validatePoint,
+  validateSendMessagePayload
+} from './intelligence/security/ipc-guards.js';
+import type { MemoryKind, ProviderId } from './intelligence/shared/types.js';
 
 let orbWindow: BrowserWindow | null = null;
+let berlinCore: BerlinCore | null = null;
 
 function createOrb() {
   orbWindow = new BrowserWindow({
@@ -44,7 +53,27 @@ let dragStart: {
   windowY: number;
 } | null = null;
 
+const VALID_MEMORY_KINDS = new Set<MemoryKind>([
+  'personal',
+  'project',
+  'preference',
+  'decision',
+  'task',
+  'fact'
+]);
+
+const VALID_PROVIDERS = new Set<ProviderId>(['openai', 'claude', 'gemini']);
+
 app.whenReady().then(() => {
+  berlinCore = new BerlinCore({
+    dataDir: app.getPath('userData'),
+    onStatusChange: (status) => {
+      if (orbWindow && !orbWindow.isDestroyed()) {
+        orbWindow.webContents.send('berlin:status-changed', status);
+      }
+    }
+  });
+
   createOrb();
 
   // Global voice-session shortcut. The orb itself also toggles on click.
@@ -53,44 +82,118 @@ app.whenReady().then(() => {
     if (orbWindow && !orbWindow.isVisible()) orbWindow.show();
   });
 
-  ipcMain.on('berlin:set-expanded', (_event, expanded: boolean) => {
-    if (!orbWindow) return;
+  ipcMain.on('berlin:set-expanded', (event, rawExpanded: unknown) => {
+    if (!isTrustedSender(event, orbWindow) || !orbWindow) return;
+    const expanded = validateBoolean(rawExpanded, 'expanded');
     orbWindow.setSize(expanded ? 360 : 104, expanded ? 260 : 104);
   });
 
-  ipcMain.on('berlin:drag-start', (event, point) => {
-  if (!orbWindow || event.sender !== orbWindow.webContents) return;
+  ipcMain.on('berlin:drag-start', (event, rawPoint: unknown) => {
+    if (!isTrustedSender(event, orbWindow) || !orbWindow) return;
+    const point = validatePoint(rawPoint);
+    const [windowX, windowY] = orbWindow.getPosition();
 
-  const [windowX, windowY] = orbWindow.getPosition();
+    dragStart = {
+      mouseX: point.screenX,
+      mouseY: point.screenY,
+      windowX,
+      windowY
+    };
+  });
 
-  dragStart = {
-    mouseX: point.screenX,
-    mouseY: point.screenY,
-    windowX,
-    windowY
-  };
-});
+  ipcMain.on('berlin:drag-move', (event, rawPoint: unknown) => {
+    if (!isTrustedSender(event, orbWindow) || !orbWindow || !dragStart) return;
+    const point = validatePoint(rawPoint);
+    const x = dragStart.windowX + point.screenX - dragStart.mouseX;
+    const y = dragStart.windowY + point.screenY - dragStart.mouseY;
 
-ipcMain.on('berlin:drag-move', (event, point) => {
-  if (!orbWindow || event.sender !== orbWindow.webContents || !dragStart) return;
+    orbWindow.setPosition(Math.round(x), Math.round(y));
+  });
 
-  const x = dragStart.windowX + point.screenX - dragStart.mouseX;
-  const y = dragStart.windowY + point.screenY - dragStart.mouseY;
+  ipcMain.on('berlin:drag-end', (event) => {
+    if (!isTrustedSender(event, orbWindow)) return;
+    dragStart = null;
+  });
 
-  orbWindow.setPosition(Math.round(x), Math.round(y));
-});
-
-ipcMain.on('berlin:drag-end', () => {
-  dragStart = null;
-});
-
-  ipcMain.handle('berlin:get-mic-permission', () => {
+  ipcMain.handle('berlin:get-mic-permission', (event) => {
+    if (!isTrustedSender(event, orbWindow)) {
+      throw new Error('Unauthorized IPC sender.');
+    }
     if (process.platform !== 'darwin') return 'unsupported-platform';
     return systemPreferences.getMediaAccessStatus('microphone');
   });
+
+  // --- B.E.R.L.I.N. 2.0 Intelligence IPC (strictly validated; API keys never leave main process) ---
+
+  ipcMain.handle('berlin:get-status', (event) => {
+    if (!isTrustedSender(event, orbWindow)) {
+      throw new Error('Unauthorized IPC sender.');
+    }
+    if (!berlinCore) throw new Error('Intelligence core is not initialized.');
+    return berlinCore.getStatus();
+  });
+
+  ipcMain.handle('berlin:send-message', async (event, rawPayload: unknown) => {
+    if (!isTrustedSender(event, orbWindow)) {
+      throw new Error('Unauthorized IPC sender.');
+    }
+    if (!berlinCore) throw new Error('Intelligence core is not initialized.');
+    const payload = validateSendMessagePayload(rawPayload);
+    return berlinCore.handleMessage(payload);
+  });
+
+  ipcMain.handle('berlin:set-override', (event, rawProvider: unknown) => {
+    if (!isTrustedSender(event, orbWindow)) {
+      throw new Error('Unauthorized IPC sender.');
+    }
+    if (!berlinCore) throw new Error('Intelligence core is not initialized.');
+    if (rawProvider === null || rawProvider === undefined) {
+      return berlinCore.setStickyOverride(null);
+    }
+    if (typeof rawProvider !== 'string' || !VALID_PROVIDERS.has(rawProvider as ProviderId)) {
+      throw new Error('Invalid provider override.');
+    }
+    return berlinCore.setStickyOverride(rawProvider as ProviderId);
+  });
+
+  ipcMain.handle('berlin:get-conversations', (event, rawLimit: unknown) => {
+    if (!isTrustedSender(event, orbWindow)) {
+      throw new Error('Unauthorized IPC sender.');
+    }
+    if (!berlinCore) throw new Error('Intelligence core is not initialized.');
+    const limit =
+      typeof rawLimit === 'number' && Number.isInteger(rawLimit) && rawLimit > 0 && rawLimit <= 100
+        ? rawLimit
+        : 20;
+    return berlinCore.listConversations(limit);
+  });
+
+  ipcMain.handle('berlin:get-memories', (event, rawOptions: unknown) => {
+    if (!isTrustedSender(event, orbWindow)) {
+      throw new Error('Unauthorized IPC sender.');
+    }
+    if (!berlinCore) throw new Error('Intelligence core is not initialized.');
+    let kind: MemoryKind | undefined;
+    let limit = 50;
+    if (rawOptions && typeof rawOptions === 'object') {
+      const opts = rawOptions as Record<string, unknown>;
+      if (typeof opts.kind === 'string' && VALID_MEMORY_KINDS.has(opts.kind as MemoryKind)) {
+        kind = opts.kind as MemoryKind;
+      }
+      if (typeof opts.limit === 'number' && Number.isInteger(opts.limit) && opts.limit > 0 && opts.limit <= 200) {
+        limit = opts.limit;
+      }
+    }
+    return berlinCore.listMemories(kind, limit);
+  });
 });
 
-app.on('will-quit', () => globalShortcut.unregisterAll());
+app.on('will-quit', () => {
+  globalShortcut.unregisterAll();
+  berlinCore?.close();
+  berlinCore = null;
+});
+
 app.on('window-all-closed', () => {
   // Keep the tray-like assistant alive on macOS; quit explicitly with Cmd+Q.
   if (process.platform !== 'darwin') app.quit();

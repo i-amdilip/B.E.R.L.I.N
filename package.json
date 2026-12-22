@@ -7,10 +7,16 @@
   "scripts": {
     "dev": "tsc -p electron/tsconfig.json && concurrently -k \"vite --host 127.0.0.1\" \"wait-on http://127.0.0.1:5173 && VITE_DEV_SERVER_URL=http://127.0.0.1:5173 electron .\"",
     "build": "tsc -b && vite build && tsc -p electron/tsconfig.json",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "berlin:cli": "tsc -p electron/tsconfig.json && node scripts/berlin-cli.mjs",
+    "berlin:keys": "tsc -p electron/tsconfig.json && electron dist-electron/tools/keychain-helper.js",
+    "test:intelligence": "tsc -p electron/tsconfig.json && node --test scripts/test-intelligence.mjs"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.24.0",
+    "@google/genai": "^3.12.0",
     "@vitejs/plugin-react": "latest",
+    "openai": "^7.80.0",
     "react": "latest",
     "react-dom": "latest"
   },

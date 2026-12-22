@@ -85,6 +85,39 @@ body,
     animation: pulse .9s ease-in-out infinite;
 }
 
+.orb.thinking {
+    border-color: rgba(156, 232, 255, .92);
+    box-shadow: 0 0 26px rgba(90, 200, 255, .68), 0 0 58px rgba(42, 145, 255, .36);
+}
+
+.orb.thinking .ring-one {
+    animation: spin-orbit 2.4s linear infinite;
+}
+
+.orb.thinking .ring-two {
+    animation: spin-orbit-reverse 3.1s linear infinite;
+}
+
+/* Subtle engine aura tints only — zero extra DOM elements or layout changes. */
+.orb[data-provider="claude"] {
+    border-color: rgba(235, 168, 128, .72);
+    box-shadow: 0 0 20px rgba(224, 138, 92, .38), inset 0 0 18px rgba(224, 138, 92, .16);
+}
+
+.orb[data-provider="gemini"] {
+    border-color: rgba(150, 178, 255, .75);
+    box-shadow: 0 0 22px rgba(110, 152, 255, .42), inset 0 0 18px rgba(110, 152, 255, .18);
+}
+
+.orb[data-switching="true"] .core {
+    animation: pulse .65s ease-in-out infinite;
+}
+
+.orb[data-error="true"] {
+    border-color: rgba(255, 122, 122, .78);
+    box-shadow: 0 0 20px rgba(255, 92, 92, .38), inset 0 0 18px rgba(255, 92, 92, .18);
+}
+
 .expanded {
     justify-content: flex-start;
     align-items: flex-start;
@@ -186,5 +219,25 @@ body,
 
     50% {
         transform: scale(1.18);
+    }
+}
+
+@keyframes spin-orbit {
+    from {
+        transform: rotateX(68deg) rotateZ(-25deg);
+    }
+
+    to {
+        transform: rotateX(68deg) rotateZ(335deg);
+    }
+}
+
+@keyframes spin-orbit-reverse {
+    from {
+        transform: rotateY(68deg) rotateZ(25deg);
+    }
+
+    to {
+        transform: rotateY(68deg) rotateZ(-335deg);
     }
 }
