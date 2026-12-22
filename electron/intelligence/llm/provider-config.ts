@@ -1,4 +1,4 @@
-himport type { ProviderId, TaskCategory } from '../shared/types.js';
+import type { ProviderId, TaskCategory } from '../shared/types.js';
 
 export interface ProviderModelConfig {
   defaultModel: string;

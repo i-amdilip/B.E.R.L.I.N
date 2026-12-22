@@ -305,3 +305,142 @@ test('secret redaction and IPC input validation enforce security boundaries', ()
   assert.throws(() => validateSendMessagePayload({ text: 'hi', overrideProvider: 'evil-provider' }));
   assert.throws(() => validateSendMessagePayload({ text: 'x'.repeat(40_000) }));
 });
+
+test('failure modes (invalid key, network, rate limit, invalid model, timeout) handle gracefully without losing history', async () => {
+  const scenarios = [
+    {
+      name: 'invalid API key',
+      code: 'auth',
+      status: 401,
+      message: 'Incorrect API key provided: sk-ant-should-redact-123456',
+      retryable: false,
+      expectedPrimaryAttempts: 1
+    },
+    {
+      name: 'network failure',
+      code: 'network',
+      status: undefined,
+      message: 'fetch failed: ECONNRESET',
+      retryable: true,
+      expectedPrimaryAttempts: 2
+    },
+    {
+      name: 'rate limit',
+      code: 'rate_limit',
+      status: 429,
+      message: 'Rate limit exceeded',
+      retryable: true,
+      expectedPrimaryAttempts: 2
+    },
+    {
+      name: 'invalid model ID',
+      code: 'model_not_found',
+      status: 404,
+      message: 'The model nonexistent-model-xyz does not exist',
+      retryable: false,
+      expectedPrimaryAttempts: 1
+    },
+    {
+      name: 'provider timeout',
+      code: 'timeout',
+      status: 408,
+      message: 'Request timed out',
+      retryable: true,
+      expectedPrimaryAttempts: 2
+    }
+  ];
+
+  for (const s of scenarios) {
+    const dir = makeTempDir();
+    const dbPath = path.join(dir, 'berlin-err.sqlite');
+    const config = loadProviderConfig();
+    config.providers.claude.maxRetries = 1;
+    config.providers.claude.retryBaseDelayMs = 5;
+
+    let claudeAttempts = 0;
+    const claude = createMockAdapter('claude', async () => {
+      claudeAttempts += 1;
+      throw new ProviderAdapterError({
+        provider: 'claude',
+        code: s.code,
+        message: s.message,
+        statusCode: s.status,
+        retryable: s.retryable
+      });
+    });
+    const core = new BerlinCore({
+      dataDir: dir,
+      dbPath,
+      config,
+      adapters: [createMockAdapter('openai'), claude, createMockAdapter('gemini')]
+    });
+
+    try {
+      const reply = await core.handleMessage({
+        text: `Debug this Java error for scenario ${s.name}:\n\`\`\`java\nint x = 1 / 0;\n\`\`\``
+      });
+      assert.equal(claudeAttempts, s.expectedPrimaryAttempts, `${s.name}: unexpected retry count`);
+      assert.equal(reply.provider, 'openai', `${s.name}: should fall back to OpenAI`);
+      assert.equal(reply.fallbackUsed, true);
+      const msgs = core.getConversationMessages(reply.conversationId);
+      assert.equal(msgs.length, 2, `${s.name}: user and fallback assistant messages must be preserved`);
+
+      const events = core.database.db.prepare('SELECT message FROM provider_events').all();
+      for (const row of events) {
+        if (row.message) {
+          assert.ok(!row.message.includes('sk-ant-should-redact-123456'), 'Secret leaked into provider_events');
+        }
+      }
+    } finally {
+      core.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // Verify user message is preserved even when ALL providers fail.
+  const dir = makeTempDir();
+  const dbPath = path.join(dir, 'berlin-all-fail.sqlite');
+  const config = loadProviderConfig();
+  for (const p of ['openai', 'claude', 'gemini']) {
+    config.providers[p].maxRetries = 0;
+  }
+  const failAll = (id) =>
+    createMockAdapter(id, async () => {
+      throw new ProviderAdapterError({
+        provider: id,
+        code: 'network',
+        message: `${id} unreachable`,
+        retryable: true
+      });
+    });
+
+  const core = new BerlinCore({
+    dataDir: dir,
+    dbPath,
+    config,
+    adapters: [failAll('openai'), failAll('claude'), failAll('gemini')]
+  });
+  try {
+    await assert.rejects(() => core.handleMessage({ text: 'Hello when offline' }));
+    const conv = core.conversations.getOrCreateActiveConversation();
+    const msgs = core.getConversationMessages(conv.id);
+    assert.equal(msgs.length, 1);
+    assert.equal(msgs[0].role, 'user');
+    assert.equal(msgs[0].content, 'Hello when offline');
+  } finally {
+    core.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('async EmbeddingProvider wrapper works cleanly with zero extra dependencies', async () => {
+  const { LocalHashEmbeddingProvider, wrapSyncEmbeddingProvider } = require('../dist-electron/intelligence/memory/retrieval.js');
+  const syncProvider = new LocalHashEmbeddingProvider();
+  const asyncProvider = wrapSyncEmbeddingProvider(syncProvider);
+  assert.equal(asyncProvider.isLocal, true);
+  assert.equal(await asyncProvider.healthCheck(), true);
+  const v1 = await asyncProvider.embed('Java NullPointerException debugging');
+  const vBatch = await asyncProvider.embedBatch(['Java NullPointerException debugging', 'weather today']);
+  assert.equal(v1.length, syncProvider.dimensions);
+  assert.equal(vBatch.length, 2);
+});

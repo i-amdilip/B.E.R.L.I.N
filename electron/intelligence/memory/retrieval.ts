@@ -7,6 +7,40 @@ export interface EmbeddingProvider {
   embed(text: string): Float32Array;
 }
 
+/**
+ * Provider-independent async embedding contract for future local neural models
+ * (e.g. Ollama `nomic-embed-text`, ONNX/transformers.js, llama.cpp embeddings).
+ * Keeping this decoupled from LLM providers ensures BERLIN owns its vector index.
+ */
+export interface AsyncEmbeddingProvider {
+  readonly modelId: string;
+  readonly dimensions: number;
+  readonly isLocal: boolean;
+  embed(text: string): Promise<Float32Array>;
+  embedBatch?(texts: string[]): Promise<Float32Array[]>;
+  healthCheck?(): Promise<boolean>;
+}
+
+export function wrapSyncEmbeddingProvider(
+  syncProvider: EmbeddingProvider,
+  isLocal = true
+): AsyncEmbeddingProvider {
+  return {
+    modelId: syncProvider.modelId,
+    dimensions: syncProvider.dimensions,
+    isLocal,
+    async embed(text: string): Promise<Float32Array> {
+      return syncProvider.embed(text);
+    },
+    async embedBatch(texts: string[]): Promise<Float32Array[]> {
+      return texts.map((t) => syncProvider.embed(t));
+    },
+    async healthCheck(): Promise<boolean> {
+      return true;
+    }
+  };
+}
+
 const DEFAULT_VECTOR_DIM = 256;
 
 const STOP_WORDS = new Set([

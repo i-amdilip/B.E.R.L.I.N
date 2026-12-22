@@ -133,8 +133,25 @@ export function normalizeProviderError(
   ) {
     code = 'timeout';
     retryable = true;
-  } else if (statusCode === 401 || statusCode === 403 || lower.includes('api key') || lower.includes('unauthorized')) {
+  } else if (statusCode === 401 || statusCode === 403 || lower.includes('api key') || lower.includes('unauthorized') || lower.includes('invalid x-api-key')) {
     code = 'auth';
+    retryable = false;
+  } else if (
+    statusCode === 404 ||
+    lower.includes('model_not_found') ||
+    lower.includes('does not exist') ||
+    (lower.includes('model') && lower.includes('not found'))
+  ) {
+    code = 'model_not_found';
+    retryable = false;
+  } else if (
+    lower.includes('no credits') ||
+    lower.includes('credit balance is too low') ||
+    lower.includes('insufficient_quota') ||
+    lower.includes('purchase credits') ||
+    lower.includes('billing')
+  ) {
+    code = 'insufficient_credits';
     retryable = false;
   } else if (statusCode === 429 || lower.includes('rate limit') || lower.includes('quota')) {
     code = 'rate_limit';

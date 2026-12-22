@@ -108,10 +108,12 @@ export interface NormalizedResponse {
 
 export type ProviderErrorCode =
   | 'auth'
+  | 'insufficient_credits'
   | 'rate_limit'
   | 'timeout'
   | 'network'
   | 'server'
+  | 'model_not_found'
   | 'bad_request'
   | 'not_configured'
   | 'unsupported'

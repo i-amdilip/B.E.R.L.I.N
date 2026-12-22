@@ -10,7 +10,7 @@ import type {
   TaskCategory
 } from './shared/types.js';
 import { registerLogSink, type ProviderEventLog } from './shared/logger.js';
-import { CredentialStore } from './security/credentials.js';
+import { CredentialStore, loadDevEnvFile } from './security/credentials.js';
 import { loadProviderConfig, type BerlinLLMConfig } from './llm/provider-config.js';
 import { OpenAIAdapter } from './llm/providers/openai.adapter.js';
 import { ClaudeAdapter } from './llm/providers/claude.adapter.js';
@@ -68,6 +68,8 @@ export class BerlinCore {
   private status: AssistantStatusPayload;
 
   constructor(options: BerlinCoreOptions) {
+    // Ensure dev `.env` overrides (including OPENAI_MODEL/ANTHROPIC_MODEL/GEMINI_MODEL) are loaded before config.
+    loadDevEnvFile();
     this.credentials = options.credentials ?? new CredentialStore(options.dataDir);
     this.config = options.config ?? loadProviderConfig();
     this.onStatusChange = options.onStatusChange;
